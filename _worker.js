@@ -26,6 +26,7 @@
  *   POST /api/reg             注册 WARP 凭证
  *   GET  /api/keys            导出完整凭证（含私钥，仅管理员）
  *   GET  /sub?token=...       订阅配置（按 UA 分流：UA 含 shadowrocket 返回小火箭订阅，
+ *                             &format=surge 或 UA 含 surge 返回 Surge 設定（見第 8.1.1 節），
  *                             其余返回 mihomo YAML；YAML 会附带 VPN Gate OpenVPN 落地节点，见第 8.2 节；
  *                             来源 IP 为 IPv6 时额外追加各协议 ipv6s 字段的补充节点（端口复用 ports），否则保持 IPv4 输出不变）
  *   GET  /stats               公开统计（免鉴权、不读 KV；别名 /api/stats）：实时拉取 admin/ips.json 后
@@ -37,14 +38,12 @@
 /* ------------------------------ 1. 常量 ------------------------------ */
 
 const DEFAULT_RAW_BASE =
-  "https://raw.githubusercontent.com/ayeh-muse/Warp.yaml/b0ab73ff493d3d0e61d6ec5a49d31397c9946c08/admin";
+    "https://raw.githubusercontent.com/ayeh-muse/Warp.yaml/b0ab73ff493d3d0e61d6ec5a49d31397c9946c08/admin";
 
-// 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
-// 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
-// 第一个入口失败就换另一个，起到分流与容错的作用。
-// 注意：这里是内部实现细节，不得出现在响应文案、注释或文档里。
+// 注册入口：直连 Cloudflare 官方 api.cloudflareclient.com（部署版修改，
+// 原版的第三方注册代理已移除；路径前缀与官方版本路径一一对应）。
 const REG_PROXIES = [
-  "https://api.cloudflareclient.com",
+    "https://api.cloudflareclient.com",
 ];
 
 // 注册端点降级链：path 与 ver（CF-Client-Version）必须严格对应，否则直接被拒。
@@ -2515,6 +2514,111 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
 }
 
 /* ---------------------------------------------------------------------------
+ * 8.1.1 Surge 订阅：WireGuard 节点（纯 WG，去掉 AmneziaWG 混淆参数）
+ *
+ * Surge 不支持 mihomo YAML / MASQUE / AmneziaWG 混淆 / OpenVPN 落地，
+ * 因此 Surge 订阅只取 AmneziaWG 端点池、用同一份 WG 凭证渲染成 Surge
+ * 原生 WireGuard 节点（[Proxy] + [WireGuard <name>] section）。
+ * 触发方式：/sub?token=...&format=surge，或 UA 含 "surge"（见 handleSub）。
+ * ------------------------------------------------------------------------- */
+
+/** Surge 订阅节点数上限（端点去重后按端口均衡取样）。 */
+const SURGE_MAX_NODES = 16;
+/** Surge 订阅每个端口最多取的节点数（避免单一端口占滿）。 */
+const SURGE_MAX_PER_PORT = 4;
+
+/**
+ * 从 AmneziaWG 端点池挑 Surge 节点端点：按 host:port 去重，
+ * 按 (port, server) 排序後每端口最多 SURGE_MAX_PER_PORT 个、總計 SURGE_MAX_NODES 個。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1）
+ * @param {object} masque MASQUE 设备记录（expandEndpoints 需要，僅作 fallback 來源）
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints）
+ * @param {boolean} [includeIpv6] 是否追加 ipv6s 補充端點
+ * @returns {Array<{ip: string, port: number}>}
+ */
+function surgeEndpoints(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+    const seen = new Set();
+    const unique = [];
+    for (const ep of expandEndpoints(PROTOCOL_AWG, masque, endpoints, includeIpv6)) {
+        const key = `${ep.ip}:${ep.port}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(ep);
+    }
+    unique.sort((a, b) => (a.port - b.port) || String(a.ip).localeCompare(String(b.ip)));
+    const perPort = new Map();
+    const picked = [];
+    for (const ep of unique) {
+        const count = perPort.get(ep.port) || 0;
+        if (count >= SURGE_MAX_PER_PORT) continue;
+        perPort.set(ep.port, count + 1);
+        picked.push(ep);
+        if (picked.length >= SURGE_MAX_NODES) break;
+    }
+    return picked;
+}
+
+/** Surge peer endpoint 寫法：IPv6 字面量需加方括號。 */
+function surgeEndpointHostPort(ep) {
+    const host = String(ep.ip);
+    const wrapped = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    return `${wrapped}:${ep.port}`;
+}
+
+/**
+ * 生成 Surge 订阅正文（設定文字，非 Base64）。
+ * 節點名 WARP-US-1..N；含 [General] / [Proxy] / [Proxy Group]（節點選擇 select、
+ * 美國出口 url-test）/ [Rule] FINAL,節點選擇 / 每節點一個 [WireGuard <name>] section。
+ * 私鑰與 server 公鑰沿用 WG 憑證（與 GetAmneziaWG 相同來源），不帶 amnezia-wg-option。
+ * @param {object} wg AmneziaWG 设备记录（KV warp:wg:v1，含 privateKey）
+ * @param {object} masque MASQUE 设备记录
+ * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints）
+ * @param {boolean} [includeIpv6] 是否追加 ipv6s 補充端點
+ * @returns {string} Surge 設定文字
+ */
+function 生成Surge订阅(wg, masque, endpoints = CFG.endpoints, includeIpv6 = false) {
+    assertWgPrivateKey(wg.privateKey);
+    const picked = surgeEndpoints(wg, masque, endpoints, includeIpv6);
+    if (!picked.length) throw new Error("surge subscription is empty");
+    const names = picked.map((_, i) => `WARP-US-${i + 1}`);
+    const lines = [
+        "# Warp.yaml Surge 訂閱（WARP WireGuard 美國出口）",
+        "[General]",
+        "loglevel = notify",
+        `dns-server = ${CFG.dns.join(", ")}`,
+        "",
+        "[Proxy]",
+        ...names.map((n) => `${n} = wireguard, section-name = ${n}`),
+        "",
+        "[Proxy Group]",
+        `節點選擇 = select, ${names.join(", ")}, DIRECT`,
+        `美國出口 = url-test, ${names.join(", ")}, url = https://www.gstatic.com/generate_204, interval = 300`,
+        "",
+        "[Rule]",
+        "FINAL,節點選擇",
+        "",
+    ];
+    picked.forEach((ep, i) => {
+        const name = names[i];
+        lines.push(
+            `[WireGuard ${name}]`,
+            `private-key = ${wg.privateKey}`,
+            "self-ip = 172.16.0.2",
+        );
+        if (CFG.enableIpv6 && wg.addressV6) {
+            lines.push(`self-ip-v6 = ${String(wg.addressV6).split("/")[0]}`);
+        }
+        lines.push(
+            `dns-server = ${CFG.dns[0] || "1.1.1.1"}`,
+            `mtu = ${CFG.mtu}`,
+            `peer = (public-key = ${wg.serverPublicKey || WG_SERVER_PUBLIC_KEY}, endpoint = ${surgeEndpointHostPort(ep)}, allowed-ips = "0.0.0.0/0, ::/0", keepalive = 25)`,
+            "",
+        );
+    });
+    return lines.join("\n");
+}
+
+/* ---------------------------------------------------------------------------
  * 8.2 VPN Gate 住宅落地：OpenVPN 节点池（仅 mihomo YAML 订阅附带）
  *
  * 数据来源：VPN Gate 公共 API（CSV，第 14 列 = 整份 .ovpn 的 base64）。
@@ -3581,6 +3685,16 @@ function isShadowrocketUa(ua) {
 }
 
 /**
+ * 按请求 UA 判断是否为 Surge 客户端（UA 全小写后包含 "surge"）。
+ * 显式 &format=surge 时不看 UA，见 handleSub。
+ * @param {string} ua 请求 User-Agent 原文（可为空串）
+ * @returns {boolean} true 表示应返回 Surge 订阅正文
+ */
+function isSurgeUa(ua) {
+    return String(ua === null || ua === undefined ? "" : ua).toLowerCase().includes("surge");
+}
+
+/**
  * 取访问者来源 IP（用于判断订阅请求是否来自 IPv6）。
  * 优先 Cloudflare 的 `CF-Connecting-IP`；本地/测试环境可回退 `X-Forwarded-For` 首项或 `X-Real-IP`。
  * @param {Request} request 访问请求
@@ -3619,11 +3733,20 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     const masque = await kvJson(env, KV_MASQUE);
     if (!wg || !masque) return subNotFound();
 
-    // UA 分流：小火箭返回 wg:// / masque:// 链接的 Base64 列表；其余一律 mihomo YAML
-    const shadowrocket = isShadowrocketUa(ua);
+    // 分流：&format=surge 或 UA 含 surge → Surge 設定；小火箭 → wg:// / masque://
+    // 链接的 Base64 列表；其余一律 mihomo YAML。format 显式指定时优先于 UA 判定。
+    const format = (url.searchParams.get("format") || "").toLowerCase();
+    const surge = format === "surge" || (format !== "shadowrocket" && format !== "yaml"
+        && format !== "clash" && format !== "mihomo" && isSurgeUa(ua));
+    const shadowrocket = !surge && isShadowrocketUa(ua);
     let body = "";
     try {
-        if (shadowrocket) {
+        if (surge) {
+            // Surge 订阅只用 WG 凭证 + AmneziaWG 端点池：不请求 VPN Gate，
+            // 但同样实时拉一次 admin/ips.json 决定节点端点
+            const endpoints = await resolveEndpoints(env, ua);
+            body = 生成Surge订阅(wg, masque, endpoints, includeIpv6);
+        } else if (shadowrocket) {
             // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
@@ -3641,6 +3764,17 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     } catch {
         // 凭证损坏同样不给提示，避免暴露内部状态
         return subNotFound();
+    }
+    if (surge) {
+        return new Response(body, {
+            status: 200,
+            headers: {
+                ...TEXT_HEADERS,
+                "content-disposition": 'attachment; filename="Warp-surge.conf"',
+                "Profile-web-page-url": url.protocol + "//" + url.host,
+                "profile-update-interval": "24",
+            },
+        });
     }
     if (shadowrocket) {
         return new Response(body, { status: 200, headers: TEXT_HEADERS });
@@ -3804,6 +3938,9 @@ export {
     // Shadowrocket（小火箭）订阅：供自检 / 测试复用，与 /sub 的 UA 分流共用同一份实现
     生成Shadowrocket订阅,
     生成Shadowrocket链接,
+    // Surge 订阅：供自检 / 测试复用，与 /sub 的 format/UA 分流共用同一份实现
+    生成Surge订阅,
+    isSurgeUa,
     // 节点生成与端点解析：供自检脚本直接验证 IP / 端口导入能力
     GetAmneziaWG,
     GetMASQUEH3,
