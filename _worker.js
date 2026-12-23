@@ -37,17 +37,14 @@
 /* ------------------------------ 1. 常量 ------------------------------ */
 
 const DEFAULT_RAW_BASE =
-    "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/refs/heads/main/admin";
+  "https://raw.githubusercontent.com/ayeh-muse/Warp.yaml/b0ab73ff493d3d0e61d6ec5a49d31397c9946c08/admin";
 
 // 注册入口：路径前缀与 api.cloudflareclient.com 上的版本路径一一对应。
 // 每次注册 API 调用都会先随机打乱这些入口的顺序（见 regProxyOrder），
 // 第一个入口失败就换另一个，起到分流与容错的作用。
 // 注意：这里是内部实现细节，不得出现在响应文案、注释或文档里。
 const REG_PROXIES = [
-    "https://api-cloudflareclient-com.cmliussss.net",
-    "https://api-cloudflareclient-com.cmliussss.com",
-    "https://g-api-cloudflareclient-com.090227.xyz",
-    "https://f-api-cloudflareclient-com.090227.xyz",
+  "https://api.cloudflareclient.com",
 ];
 
 // 注册端点降级链：path 与 ver（CF-Client-Version）必须严格对应，否则直接被拒。
